@@ -5,6 +5,7 @@ import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.android.apksig.ApkSigner
+import com.android.apksig.ApkVerifier
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -23,6 +24,18 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
+data class PdalifePatchReport(
+    val configAssetsFound: List<String> = emptyList(),
+    val configAssetsRemoved: List<String> = emptyList(),
+    val nativeLibrariesFound: List<String> = emptyList(),
+    val applicationComponentFound: Boolean = false
+) {
+    val injectorDetected: Boolean
+        get() = configAssetsFound.isNotEmpty() ||
+            nativeLibrariesFound.isNotEmpty() ||
+            applicationComponentFound
+}
+
 data class ApkPatchResult(
     val outputApk: File?,
     val removedEntries: List<String>,
@@ -31,6 +44,8 @@ data class ApkPatchResult(
     val totalEntries: Int,
     val removedKnownDistributorLinks: Int = 0,
     val modifiedTextFiles: List<String> = emptyList(),
+    val pdalifeReport: PdalifePatchReport = PdalifePatchReport(),
+    val signatureVerified: Boolean = false,
     val error: String? = null
 )
 
@@ -40,6 +55,7 @@ object ApkAutoPatcher {
     private const val SIGNING_ALIAS = "GameTextLabLocalApkSignerV1"
     private const val MAX_ENTRIES = 150_000
     private const val MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024
+    private const val MAX_MANIFEST_SCAN_BYTES = 1024 * 1024
 
     private val adDirectories = setOf(
         "ad", "ads", "advert", "advertising", "advertisements",
@@ -59,17 +75,20 @@ object ApkAutoPatcher {
     fun cleanAndSign(context: Context, sourceUri: Uri): ApkPatchResult {
         val cache = File(context.cacheDir, "apk-cleaner").apply { mkdirs() }
         val unsigned = File(cache, "patched-unsigned.apk")
-        val signed = File(cache, "GameTextLab-cleaned.apk")
+        val signed = File(cache, "GameTextLab-patched.apk")
         unsigned.delete()
         signed.delete()
 
         val removed = mutableListOf<String>()
         val modifiedFiles = mutableListOf<String>()
+        val pdalifeAssets = mutableListOf<String>()
+        val pdalifeLibraries = mutableListOf<String>()
         var signaturesRemoved = 0
         var linksFound = 0
         var knownLinksRemoved = 0
         var total = 0
         var manifestFound = false
+        var pdalifeApplicationFound = false
 
         val input = context.contentResolver.openInputStream(sourceUri)
             ?: return ApkPatchResult(null, emptyList(), 0, 0, 0, error = "Не удалось открыть исходный APK")
@@ -84,12 +103,34 @@ object ApkAutoPatcher {
                             throw IllegalArgumentException("Слишком много элементов в APK; лимит: $MAX_ENTRIES")
                         }
                         val name = entry.name
-                        if (name == "AndroidManifest.xml") manifestFound = true
+                        val normalizedName = name.replace('\\', '/')
+                        if (normalizedName == "AndroidManifest.xml") manifestFound = true
 
                         when {
                             isOldSignatureFile(name) -> {
                                 signaturesRemoved++
                                 drainEntry(zip)
+                            }
+                            isPdalifeConfigAsset(name) -> {
+                                // These two filenames are the documented PDALIFE injector config.
+                                // Keep the native library and manifest entry: both may be required
+                                // by the host game's JNI methods.
+                                pdalifeAssets += name
+                                removed += name
+                                drainEntry(zip)
+                            }
+                            isPdalifeNativeLibrary(name) -> {
+                                pdalifeLibraries += name
+                                writeEntry(output, entry, zip, cache, null)
+                            }
+                            normalizedName == "AndroidManifest.xml" && !entry.isDirectory -> {
+                                val bytes = readLimited(zip, MAX_MANIFEST_SCAN_BYTES + 1)
+                                if (bytes.size <= MAX_MANIFEST_SCAN_BYTES) {
+                                    pdalifeApplicationFound =
+                                        containsEncodedText(bytes, "com.pdalife.PdaApplication")
+                                }
+                                // Binary AndroidManifest.xml is deliberately preserved byte-for-byte.
+                                writeEntry(output, entry, zip, cache, bytes)
                             }
                             isHighConfidenceAdAsset(name) -> {
                                 removed += name
@@ -144,6 +185,13 @@ object ApkAutoPatcher {
             throw IllegalStateException("Подписчик не создал выходной APK")
         }
 
+        val verification = ApkVerifier.Builder(signed).build().verify()
+        if (!verification.isVerified) {
+            signed.delete()
+            val details = verification.errors.joinToString("; ").ifBlank { "неизвестная ошибка проверки" }
+            throw IllegalStateException("Проверка подписи APK не пройдена: $details")
+        }
+
         return ApkPatchResult(
             outputApk = signed,
             removedEntries = removed,
@@ -151,8 +199,47 @@ object ApkAutoPatcher {
             possibleLinks = linksFound,
             totalEntries = total,
             removedKnownDistributorLinks = knownLinksRemoved,
-            modifiedTextFiles = modifiedFiles
+            modifiedTextFiles = modifiedFiles,
+            pdalifeReport = PdalifePatchReport(
+                configAssetsFound = pdalifeAssets.toList(),
+                configAssetsRemoved = pdalifeAssets.toList(),
+                nativeLibrariesFound = pdalifeLibraries.toList(),
+                applicationComponentFound = pdalifeApplicationFound
+            ),
+            signatureVerified = true
         )
+    }
+
+    private fun isPdalifeConfigAsset(rawName: String): Boolean {
+        val normalized = rawName.replace('\\', '/').trimStart('/').lowercase(Locale.ROOT)
+        return normalized == "assets/pdalife.conf" || normalized == "assets/pdalife.bin"
+    }
+
+    private fun isPdalifeNativeLibrary(rawName: String): Boolean {
+        val normalized = rawName.replace('\\', '/').lowercase(Locale.ROOT)
+        return Regex("""^lib/[^/]+/libpdalife\.so$""").matches(normalized)
+    }
+
+    private fun containsEncodedText(bytes: ByteArray, value: String): Boolean {
+        return containsBytes(bytes, value.toByteArray(StandardCharsets.UTF_8)) ||
+            containsBytes(bytes, value.toByteArray(Charset.forName("UTF-16LE"))) ||
+            containsBytes(bytes, value.toByteArray(Charset.forName("UTF-16BE")))
+    }
+
+    private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.size) return false
+        val last = haystack.size - needle.size
+        for (start in 0..last) {
+            var match = true
+            for (offset in needle.indices) {
+                if (haystack[start + offset] != needle[offset]) {
+                    match = false
+                    break
+                }
+            }
+            if (match) return true
+        }
+        return false
     }
 
     private fun decodeText(bytes: ByteArray): DecodedText? {
