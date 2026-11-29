@@ -5,17 +5,20 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
-import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var status: TextView
     private lateinit var results: LinearLayout
+    private lateinit var saveButton: Button
+    private var patchedApk: File? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,17 +33,23 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Android-лаборатория русификации и очистки игровых ресурсов"
+            text = "Автоматическая очистка APK от отдельных рекламных ресурсов"
             textSize = 14f
             setTextColor(Color.rgb(185, 194, 207))
-            setPadding(0, dp(8), 0, dp(20))
+            setPadding(0, dp(8), 0, dp(18))
         })
         root.addView(Button(this).apply {
-            text = "Выбрать APK или ZIP"
-            setOnClickListener { openArchivePicker() }
+            text = "Выбрать APK и очистить"
+            setOnClickListener { openApkPicker() }
         })
+        saveButton = Button(this).apply {
+            text = "Сохранить пропатченный APK"
+            visibility = View.GONE
+            setOnClickListener { openSavePicker() }
+        }
+        root.addView(saveButton)
         status = TextView(this).apply {
-            text = "Выберите APK/ZIP. Анализ выполняется локально, без загрузки игры в интернет."
+            text = "Выберите APK-файл. Обработка выполняется локально."
             textSize = 14f
             setTextColor(Color.rgb(220, 225, 234))
             setPadding(0, dp(16), 0, dp(12))
@@ -55,54 +64,108 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun openArchivePicker() {
+    private fun openApkPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
-                "application/vnd.android.package-archive",
-                "application/zip",
-                "application/x-zip-compressed",
-                "application/octet-stream"
-            ))
+            type = "application/vnd.android.package-archive"
         }
-        startActivityForResult(intent, REQUEST_OPEN_ARCHIVE)
+        startActivityForResult(intent, REQUEST_OPEN_APK)
     }
 
-    @Deprecated("Platform document picker is used to keep the first build dependency-free.")
+    private fun openSavePicker() {
+        if (patchedApk?.exists() != true) return
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/vnd.android.package-archive"
+            putExtra(Intent.EXTRA_TITLE, "GameTextLab-cleaned.apk")
+        }
+        startActivityForResult(intent, REQUEST_SAVE_APK)
+    }
+
+    @Deprecated("The platform document picker is used for Android 8+ compatibility.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQUEST_OPEN_ARCHIVE || resultCode != RESULT_OK) return
+        if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
-        scan(uri)
+        when (requestCode) {
+            REQUEST_OPEN_APK -> cleanApk(uri)
+            REQUEST_SAVE_APK -> savePatchedApk(uri)
+        }
     }
 
-    private fun scan(uri: Uri) {
-        status.text = "Анализирую архив…"
+    private fun cleanApk(uri: Uri) {
+        patchedApk = null
+        saveButton.visibility = View.GONE
+        status.text = "Анализирую и очищаю APK. Большие игры могут обрабатываться несколько минут…"
         results.removeAllViews()
+
         worker.execute {
-            val report = try {
-                ArchiveScanner.scan(this, uri)
+            val result = try {
+                ApkAutoPatcher.cleanAndSign(this, uri)
             } catch (error: Exception) {
-                ScanReport(0, 0, emptyList(), error.message ?: error.javaClass.simpleName)
+                ApkPatchResult(
+                    outputApk = null,
+                    removedEntries = emptyList(),
+                    ignoredSignatureEntries = 0,
+                    possibleLinks = 0,
+                    totalEntries = 0,
+                    error = error.message ?: error.javaClass.simpleName
+                )
             }
             runOnUiThread {
-                if (report.error != null) {
-                    status.text = "Не удалось прочитать архив: " + report.error
+                if (result.error != null || result.outputApk == null) {
+                    status.text = "Не удалось собрать APK: " + (result.error ?: "неизвестная ошибка")
                     return@runOnUiThread
                 }
-                status.text = "Проверено файлов: " + report.scannedEntries +
-                    ". Частично просмотрено больших файлов: " + report.truncatedEntries +
-                    ". Кандидатов: " + report.findings.size +
-                    ".\nКаждую находку нужно проверить вручную."
-                if (report.findings.isEmpty()) {
-                    addResult("Подозрительных вставок не найдено",
-                        "Сканер не обнаружил известных признаков рекламы или внешних переходов.")
+                patchedApk = result.outputApk
+                status.text = "Готово. Проверено файлов: " + result.totalEntries +
+                    ". Удалено отдельных рекламных файлов: " + result.removedEntries.size +
+                    ". Старых файлов подписи удалено: " + result.ignoredSignatureEntries +
+                    ".\nAPK подписан локальным ключом GameText Lab."
+                saveButton.visibility = View.VISIBLE
+
+                if (result.removedEntries.isEmpty()) {
+                    addResult(
+                        "Реклама не была однозначно выделена",
+                        "Не найдено отдельных файлов в явных рекламных папках или с однозначными рекламными именами. APK пересобран и подписан, но ссылки, программный код, текст внутри атласов и серверная реклама не изменялись."
+                    )
                 } else {
-                    report.findings.forEach { finding ->
-                        addResult(finding.entryName,
-                            finding.category + ": " + finding.reason + "\n" + finding.sample)
+                    result.removedEntries.forEach { name ->
+                        addResult("Удалён рекламный ресурс", name)
                     }
+                }
+                if (result.possibleLinks > 0) {
+                    addResult(
+                        "Ссылки оставлены без изменений",
+                        "Найдено текстовых файлов с URL: " + result.possibleLinks +
+                            ". Они не вырезаны, поскольку могут быть нужны игре для входа, серверов, обновлений и других штатных функций."
+                    )
+                }
+                addResult(
+                    "Важно перед установкой",
+                    "APK подписан ключом этого устройства, а не разработчика. Его нельзя установить поверх оригинала с другой подписью. Сначала сохраните игровые данные: может потребоваться удалить исходное приложение и установить эту копию."
+                )
+            }
+        }
+    }
+
+    private fun savePatchedApk(destination: Uri) {
+        val source = patchedApk ?: return
+        status.text = "Сохраняю готовый APK…"
+        worker.execute {
+            val error = try {
+                contentResolver.openOutputStream(destination, "w")?.use { output ->
+                    source.inputStream().use { input -> input.copyTo(output) }
+                } ?: error("Не удалось открыть место сохранения")
+                null
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            runOnUiThread {
+                status.text = if (error == null) {
+                    "Пропатченный APK сохранён. Его можно установить через файловый менеджер."
+                } else {
+                    "Ошибка сохранения APK: " + error
                 }
             }
         }
@@ -139,6 +202,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private const val REQUEST_OPEN_ARCHIVE = 4201
+        private const val REQUEST_OPEN_APK = 4201
+        private const val REQUEST_SAVE_APK = 4202
     }
 }
