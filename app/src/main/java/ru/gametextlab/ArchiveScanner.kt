@@ -19,10 +19,6 @@ data class ScanReport(
     val error: String? = null
 )
 
-/**
- * Read-only first-pass scanner for APK/ZIP containers.
- * Findings are candidates for manual review, never automatic deletion.
- */
 object ArchiveScanner {
     private const val MAX_ENTRIES = 15_000
     private const val MAX_ENTRY_BYTES = 2 * 1024 * 1024
@@ -93,10 +89,18 @@ object ArchiveScanner {
         ).distinct()
 
         candidates.forEach { text ->
+            DistributorLinkRules.findMatches(text).forEach { domain ->
+                found += ScanFinding(
+                    name,
+                    "Ссылка сайта-распространителя",
+                    "Найден адрес одного из известных сайтов из списка очистки",
+                    domain.take(180)
+                )
+            }
             urlPattern.findAll(text).take(30).forEach { match ->
                 val url = match.value.trimEnd('.', ',', ';', ')', ']', '}')
                 found += ScanFinding(name, "Внешняя ссылка",
-                    "Найдена строка URL; проверьте, не ведёт ли она на рекламную или стороннюю страницу",
+                    "Найдена строка URL; проверьте, не является ли она рекламной",
                     url.take(180))
             }
             promoText.findAll(text).take(20).forEach { match ->
@@ -106,7 +110,7 @@ object ArchiveScanner {
             }
             redirectPattern.findAll(text).take(20).forEach { match ->
                 found += ScanFinding(name, "Возможный переход",
-                    "Найден маркер открытия ссылки или перенаправления; это не доказывает наличие рекламы",
+                    "Найден маркер открытия ссылки или перенаправления",
                     contextSnippet(text, match.range.first, match.range.last))
             }
         }
