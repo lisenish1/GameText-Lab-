@@ -33,7 +33,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
         })
         root.addView(TextView(this).apply {
-            text = "Автоматическая очистка APK от отдельных рекламных ресурсов"
+            text = "Очистка APK от ссылок APKVision, PDALife и AndroidApplications"
             textSize = 14f
             setTextColor(Color.rgb(185, 194, 207))
             setPadding(0, dp(8), 0, dp(18))
@@ -96,9 +96,8 @@ class MainActivity : Activity() {
     private fun cleanApk(uri: Uri) {
         patchedApk = null
         saveButton.visibility = View.GONE
-        status.text = "Анализирую и очищаю APK. Большие игры могут обрабатываться несколько минут…"
+        status.text = "Ищу ссылки APKVision, PDALife и AndroidApplications, затем пересобираю APK…"
         results.removeAllViews()
-
         worker.execute {
             val result = try {
                 ApkAutoPatcher.cleanAndSign(this, uri)
@@ -118,32 +117,35 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 patchedApk = result.outputApk
-                status.text = "Готово. Проверено файлов: " + result.totalEntries +
-                    ". Удалено отдельных рекламных файлов: " + result.removedEntries.size +
-                    ". Старых файлов подписи удалено: " + result.ignoredSignatureEntries +
+                status.text = "Готово. Проверено элементов: " + result.totalEntries +
+                    ". Удалено ссылок сайтов: " + result.removedKnownDistributorLinks +
+                    ". Изменено текстовых файлов: " + result.modifiedTextFiles.size +
+                    ". Удалено рекламных медиа: " + result.removedEntries.size +
                     ".\nAPK подписан локальным ключом GameText Lab."
                 saveButton.visibility = View.VISIBLE
 
-                if (result.removedEntries.isEmpty()) {
+                result.modifiedTextFiles.forEach { name ->
+                    addResult("Удалены ссылки сайтов-распространителей", name)
+                }
+                result.removedEntries.forEach { name ->
+                    addResult("Удалён отдельный рекламный медиафайл", name)
+                }
+                if (result.removedKnownDistributorLinks == 0 && result.removedEntries.isEmpty()) {
                     addResult(
-                        "Реклама не была однозначно выделена",
-                        "Не найдено отдельных файлов в явных рекламных папках или с однозначными рекламными именами. APK пересобран и подписан, но ссылки, программный код, текст внутри атласов и серверная реклама не изменялись."
+                        "Точные ссылки не найдены",
+                        "В обычных текстовых файлах APK не обнаружены адреса APKVision, PDALife или AndroidApplications. Ссылки в DEX, бинарных ресурсах, Unity/Unreal-файлах и серверные переходы этой версией пока не удаляются."
                     )
-                } else {
-                    result.removedEntries.forEach { name ->
-                        addResult("Удалён рекламный ресурс", name)
-                    }
                 }
                 if (result.possibleLinks > 0) {
                     addResult(
-                        "Ссылки оставлены без изменений",
-                        "Найдено текстовых файлов с URL: " + result.possibleLinks +
-                            ". Они не вырезаны, поскольку могут быть нужны игре для входа, серверов, обновлений и других штатных функций."
+                        "Другие URL оставлены",
+                        "Найдено URL в текстовых ресурсах: " + result.possibleLinks +
+                            ". Удаляются только известные домены распространителей; остальные ссылки могут быть нужны игре."
                     )
                 }
                 addResult(
                     "Важно перед установкой",
-                    "APK подписан ключом этого устройства, а не разработчика. Его нельзя установить поверх оригинала с другой подписью. Сначала сохраните игровые данные: может потребоваться удалить исходное приложение и установить эту копию."
+                    "Подпись APK отличается от оригинальной. Сохрани игровые данные: для установки может потребоваться удалить оригинал. Проверь работоспособность пропатченной копии перед удалением резервной копии."
                 )
             }
         }
