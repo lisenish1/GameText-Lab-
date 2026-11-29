@@ -1,0 +1,275 @@
+package ru.gametextlab
+
+import android.content.Context
+import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.android.apksig.ApkSigner
+import java.io.File
+import java.io.FileOutputStream
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
+import java.util.Locale
+import java.util.UUID
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+data class ApkPatchResult(
+    val outputApk: File?,
+    val removedEntries: List<String>,
+    val ignoredSignatureEntries: Int,
+    val possibleLinks: Int,
+    val totalEntries: Int,
+    val error: String? = null
+)
+
+/**
+ * Conservative offline APK cleaner.
+ * Only standalone media inside explicit advertising asset folders is removed.
+ * DEX, native code, manifest, compiled resources and arbitrary URLs are preserved.
+ */
+object ApkAutoPatcher {
+    private const val SIGNING_ALIAS = "GameTextLabLocalApkSignerV1"
+    private const val MAX_ENTRIES = 150_000
+    private const val MAX_TEXT_SCAN_BYTES = 1024 * 1024
+
+    private val adDirectories = setOf(
+        "ad", "ads", "advert", "advertising", "advertisements",
+        "promo", "promotions", "sponsor", "sponsored", "interstitial"
+    )
+    private val mediaExtensions = setOf(
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "webm"
+    )
+    private val explicitPromoName = Regex(
+        """^(ad|ads|advert|advertisement|promo|sponsor|interstitial)[_-].+\.(png|jpe?g|webp|gif|bmp|mp4|webm)$|^.+[_-](ad_banner|banner_ad|promo_splash|sponsor_logo|interstitial)\.(png|jpe?g|webp|gif|bmp|mp4|webm)$"""
+    )
+    private val urlRegex = Regex(
+        """https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun cleanAndSign(context: Context, sourceUri: Uri): ApkPatchResult {
+        val cache = File(context.cacheDir, "apk-cleaner").apply { mkdirs() }
+        val unsigned = File(cache, "patched-unsigned.apk")
+        val signed = File(cache, "GameTextLab-cleaned.apk")
+        unsigned.delete()
+        signed.delete()
+
+        val removed = mutableListOf<String>()
+        var signaturesRemoved = 0
+        var linksFound = 0
+        var total = 0
+        var manifestFound = false
+
+        val input = context.contentResolver.openInputStream(sourceUri)
+            ?: return ApkPatchResult(null, emptyList(), 0, 0, 0, "Не удалось открыть исходный APK")
+
+        input.use { raw ->
+            ZipInputStream(raw).use { zip ->
+                ZipOutputStream(FileOutputStream(unsigned)).use { output ->
+                    output.setLevel(6)
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        if (++total > MAX_ENTRIES) {
+                            throw IllegalArgumentException("Слишком много элементов в APK; лимит: $MAX_ENTRIES")
+                        }
+                        val name = entry.name
+                        if (name == "AndroidManifest.xml") manifestFound = true
+
+                        when {
+                            isOldSignatureFile(name) -> {
+                                signaturesRemoved++
+                                drainEntry(zip)
+                            }
+                            isHighConfidenceAdAsset(name) -> {
+                                removed += name
+                                drainEntry(zip)
+                            }
+                            else -> {
+                                if (isTextLike(name) && !entry.isDirectory) {
+                                    val bytes = readLimited(zip, MAX_TEXT_SCAN_BYTES)
+                                    if (urlRegex.containsMatchIn(String(bytes, Charsets.UTF_8))) linksFound++
+                                    writeEntry(output, entry, zip, cache, bytes)
+                                } else {
+                                    writeEntry(output, entry, zip, cache, null)
+                                }
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+        }
+
+        if (!manifestFound) {
+            unsigned.delete()
+            throw IllegalArgumentException("Файл не похож на обычный APK: AndroidManifest.xml не найден")
+        }
+
+        val signer = createSignerConfig()
+        ApkSigner.Builder(listOf(signer))
+            .setInputApk(unsigned)
+            .setOutputApk(signed)
+            .setV1SigningEnabled(true)
+            .setV2SigningEnabled(true)
+            .setV3SigningEnabled(true)
+            .setV4SigningEnabled(false)
+            .setLibraryPageAlignmentBytes(16384)
+            .setAlignmentPreserved(false)
+            .build()
+            .sign()
+
+        unsigned.delete()
+        if (!signed.exists() || signed.length() == 0L) {
+            throw IllegalStateException("Подписчик не создал выходной APK")
+        }
+
+        return ApkPatchResult(
+            outputApk = signed,
+            removedEntries = removed,
+            ignoredSignatureEntries = signaturesRemoved,
+            possibleLinks = linksFound,
+            totalEntries = total
+        )
+    }
+
+    private fun writeEntry(
+        output: ZipOutputStream,
+        original: ZipEntry,
+        input: ZipInputStream,
+        cache: File,
+        alreadyRead: ByteArray?
+    ) {
+        val metadata = ZipEntry(original.name).apply {
+            time = original.time
+            comment = original.comment
+        }
+
+        if (original.method == ZipEntry.STORED) {
+            val temp = File(cache, "entry-" + UUID.randomUUID() + ".tmp")
+            val crc = CRC32()
+            var size = 0L
+            temp.outputStream().buffered().use { fileOut ->
+                if (alreadyRead != null) {
+                    fileOut.write(alreadyRead)
+                    crc.update(alreadyRead)
+                    size += alreadyRead.size
+                }
+                size += copyAndChecksum(input, fileOut, crc)
+            }
+            metadata.method = ZipEntry.STORED
+            metadata.size = size
+            metadata.compressedSize = size
+            metadata.crc = crc.value
+            output.putNextEntry(metadata)
+            temp.inputStream().buffered().use { it.copyTo(output) }
+            output.closeEntry()
+            temp.delete()
+        } else {
+            metadata.method = ZipEntry.DEFLATED
+            output.putNextEntry(metadata)
+            if (alreadyRead != null) {
+                output.write(alreadyRead)
+                copyAndChecksum(input, output, null)
+            } else {
+                input.copyTo(output)
+            }
+            output.closeEntry()
+        }
+    }
+
+    private fun copyAndChecksum(
+        input: java.io.InputStream,
+        output: java.io.OutputStream,
+        crc: CRC32?
+    ): Long {
+        val buffer = ByteArray(32 * 1024)
+        var total = 0L
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            output.write(buffer, 0, count)
+            crc?.update(buffer, 0, count)
+            total += count
+        }
+        return total
+    }
+
+    private fun isHighConfidenceAdAsset(rawName: String): Boolean {
+        val name = rawName.replace('\\', '/').lowercase(Locale.ROOT)
+        if (!name.startsWith("assets/")) return false
+        val parts = name.split('/').filter { it.isNotBlank() }
+        if (parts.size < 2) return false
+
+        val extension = parts.last().substringAfterLast('.', "")
+        if (extension !in mediaExtensions) return false
+
+        val folders = parts.drop(1).dropLast(1).toSet()
+        if (folders.any { it in adDirectories }) return true
+        return explicitPromoName.matches(parts.last())
+    }
+
+    private fun isTextLike(name: String): Boolean {
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return extension in setOf("txt", "json", "xml", "html", "htm", "js", "css", "ini", "cfg", "properties")
+    }
+
+    private fun isOldSignatureFile(name: String): Boolean {
+        val normalized = name.replace('\\', '/').uppercase(Locale.ROOT)
+        if (!normalized.startsWith("META-INF/")) return false
+        val leaf = normalized.substringAfterLast('/')
+        return leaf == "MANIFEST.MF" ||
+            leaf.endsWith(".SF") || leaf.endsWith(".RSA") ||
+            leaf.endsWith(".DSA") || leaf.endsWith(".EC") ||
+            leaf.startsWith("SIG-")
+    }
+
+    private fun drainEntry(input: ZipInputStream) {
+        val buffer = ByteArray(16 * 1024)
+        while (input.read(buffer) >= 0) { }
+    }
+
+    private fun readLimited(input: ZipInputStream, limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (out.size() < limit) {
+            val count = input.read(buffer, 0, minOf(buffer.size, limit - out.size()))
+            if (count < 0) break
+            out.write(buffer, 0, count)
+        }
+        return out.toByteArray()
+    }
+
+    private fun createSignerConfig(): ApkSigner.SignerConfig {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (!store.containsAlias(SIGNING_ALIAS)) {
+            val generator = KeyPairGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_RSA,
+                "AndroidKeyStore"
+            )
+            val spec = KeyGenParameterSpec.Builder(
+                SIGNING_ALIAS,
+                KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+            )
+                .setKeySize(2048)
+                .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA512)
+                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                .build()
+            generator.initialize(spec)
+            generator.generateKeyPair()
+        }
+
+        val privateKey = store.getKey(SIGNING_ALIAS, null) as PrivateKey
+        val certificate = store.getCertificate(SIGNING_ALIAS) as X509Certificate
+        return ApkSigner.SignerConfig.Builder(
+            "GameTextLab",
+            privateKey,
+            listOf(certificate)
+        ).build()
+    }
+}
