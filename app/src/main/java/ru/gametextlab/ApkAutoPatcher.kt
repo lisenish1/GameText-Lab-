@@ -7,6 +7,11 @@ import android.security.keystore.KeyProperties
 import com.android.apksig.ApkSigner
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -24,18 +29,17 @@ data class ApkPatchResult(
     val ignoredSignatureEntries: Int,
     val possibleLinks: Int,
     val totalEntries: Int,
+    val removedKnownDistributorLinks: Int = 0,
+    val modifiedTextFiles: List<String> = emptyList(),
     val error: String? = null
 )
 
-/**
- * Conservative offline APK cleaner.
- * Only standalone media inside explicit advertising asset folders is removed.
- * DEX, native code, manifest, compiled resources and arbitrary URLs are preserved.
- */
+private data class DecodedText(val value: String, val charset: Charset)
+
 object ApkAutoPatcher {
     private const val SIGNING_ALIAS = "GameTextLabLocalApkSignerV1"
     private const val MAX_ENTRIES = 150_000
-    private const val MAX_TEXT_SCAN_BYTES = 1024 * 1024
+    private const val MAX_TEXT_SCAN_BYTES = 4 * 1024 * 1024
 
     private val adDirectories = setOf(
         "ad", "ads", "advert", "advertising", "advertisements",
@@ -60,13 +64,15 @@ object ApkAutoPatcher {
         signed.delete()
 
         val removed = mutableListOf<String>()
+        val modifiedFiles = mutableListOf<String>()
         var signaturesRemoved = 0
         var linksFound = 0
+        var knownLinksRemoved = 0
         var total = 0
         var manifestFound = false
 
         val input = context.contentResolver.openInputStream(sourceUri)
-            ?: return ApkPatchResult(null, emptyList(), 0, 0, 0, "Не удалось открыть исходный APK")
+            ?: return ApkPatchResult(null, emptyList(), 0, 0, 0, error = "Не удалось открыть исходный APK")
 
         input.use { raw ->
             ZipInputStream(raw).use { zip ->
@@ -89,15 +95,24 @@ object ApkAutoPatcher {
                                 removed += name
                                 drainEntry(zip)
                             }
-                            else -> {
-                                if (isTextLike(name) && !entry.isDirectory) {
-                                    val bytes = readLimited(zip, MAX_TEXT_SCAN_BYTES)
-                                    if (urlRegex.containsMatchIn(String(bytes, Charsets.UTF_8))) linksFound++
-                                    writeEntry(output, entry, zip, cache, bytes)
+                            isTextLike(name) && !entry.isDirectory -> {
+                                val bytes = readLimited(zip, MAX_TEXT_SCAN_BYTES + 1)
+                                val decoded = if (bytes.size <= MAX_TEXT_SCAN_BYTES) decodeText(bytes) else null
+                                if (decoded != null) {
+                                    linksFound += urlRegex.findAll(decoded.value).count()
+                                    val cleaned = DistributorLinkRules.clean(decoded.value)
+                                    if (cleaned.changed) {
+                                        knownLinksRemoved += cleaned.removedCount
+                                        modifiedFiles += name
+                                        writeBytesEntry(output, entry, cleaned.text.toByteArray(decoded.charset))
+                                    } else {
+                                        writeEntry(output, entry, zip, cache, bytes)
+                                    }
                                 } else {
-                                    writeEntry(output, entry, zip, cache, null)
+                                    writeEntry(output, entry, zip, cache, bytes)
                                 }
                             }
+                            else -> writeEntry(output, entry, zip, cache, null)
                         }
                         zip.closeEntry()
                         entry = zip.nextEntry
@@ -134,8 +149,47 @@ object ApkAutoPatcher {
             removedEntries = removed,
             ignoredSignatureEntries = signaturesRemoved,
             possibleLinks = linksFound,
-            totalEntries = total
+            totalEntries = total,
+            removedKnownDistributorLinks = knownLinksRemoved,
+            modifiedTextFiles = modifiedFiles
         )
+    }
+
+    private fun decodeText(bytes: ByteArray): DecodedText? {
+        val charset = when {
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                Charset.forName("UTF-16LE")
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                Charset.forName("UTF-16BE")
+            else -> StandardCharsets.UTF_8
+        }
+        return try {
+            val decoder = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            DecodedText(decoder.decode(ByteBuffer.wrap(bytes)).toString(), charset)
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    private fun writeBytesEntry(output: ZipOutputStream, original: ZipEntry, bytes: ByteArray) {
+        val metadata = ZipEntry(original.name).apply {
+            time = original.time
+            comment = original.comment
+        }
+        if (original.method == ZipEntry.STORED) {
+            val crc = CRC32().apply { update(bytes) }
+            metadata.method = ZipEntry.STORED
+            metadata.size = bytes.size.toLong()
+            metadata.compressedSize = bytes.size.toLong()
+            metadata.crc = crc.value
+        } else {
+            metadata.method = ZipEntry.DEFLATED
+        }
+        output.putNextEntry(metadata)
+        output.write(bytes)
+        output.closeEntry()
     }
 
     private fun writeEntry(
@@ -149,7 +203,6 @@ object ApkAutoPatcher {
             time = original.time
             comment = original.comment
         }
-
         if (original.method == ZipEntry.STORED) {
             val temp = File(cache, "entry-" + UUID.randomUUID() + ".tmp")
             val crc = CRC32()
@@ -205,13 +258,10 @@ object ApkAutoPatcher {
         if (!name.startsWith("assets/")) return false
         val parts = name.split('/').filter { it.isNotBlank() }
         if (parts.size < 2) return false
-
         val extension = parts.last().substringAfterLast('.', "")
         if (extension !in mediaExtensions) return false
-
         val folders = parts.drop(1).dropLast(1).toSet()
-        if (folders.any { it in adDirectories }) return true
-        return explicitPromoName.matches(parts.last())
+        return folders.any { it in adDirectories } || explicitPromoName.matches(parts.last())
     }
 
     private fun isTextLike(name: String): Boolean {
@@ -248,10 +298,7 @@ object ApkAutoPatcher {
     private fun createSignerConfig(): ApkSigner.SignerConfig {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (!store.containsAlias(SIGNING_ALIAS)) {
-            val generator = KeyPairGenerator.getInstance(
-                KeyProperties.KEY_ALGORITHM_RSA,
-                "AndroidKeyStore"
-            )
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
             val spec = KeyGenParameterSpec.Builder(
                 SIGNING_ALIAS,
                 KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
@@ -263,13 +310,8 @@ object ApkAutoPatcher {
             generator.initialize(spec)
             generator.generateKeyPair()
         }
-
         val privateKey = store.getKey(SIGNING_ALIAS, null) as PrivateKey
         val certificate = store.getCertificate(SIGNING_ALIAS) as X509Certificate
-        return ApkSigner.SignerConfig.Builder(
-            "GameTextLab",
-            privateKey,
-            listOf(certificate)
-        ).build()
+        return ApkSigner.SignerConfig.Builder("GameTextLab", privateKey, listOf(certificate)).build()
     }
 }
